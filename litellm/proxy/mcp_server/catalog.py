@@ -1132,9 +1132,17 @@ _HOLD_ACTIVE_LUA: Final = (
 
 _RELEASE_ACTIVE_LUA: Final = (
     "local now = tonumber(ARGV[1])\n"
-    "if tonumber(ARGV[2]) > 0 then redis.call('ZADD', KEYS[1], tonumber(ARGV[3]), ARGV[4])"
-    " else redis.call('ZREM', KEYS[1], ARGV[4]) end\n"
+    "for _, member in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do\n"
+    "  if string.sub(member, 1, 5) == 'idle:' then redis.call('ZREM', KEYS[1], member) end\n"
+    "end\n"
+    "if tonumber(ARGV[2]) > 0 then redis.call('ZADD', KEYS[1], tonumber(ARGV[3]), ARGV[4]) end\n"
     "redis.call('ZREM', KEYS[1], ARGV[5])\n"
+    "redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)\n" + _LEASE_TTL_TAIL_LUA
+)
+
+_SHORTEN_IDLE_LUA: Final = (
+    "local now = tonumber(ARGV[1])\n"
+    "if redis.call('ZSCORE', KEYS[1], ARGV[3]) then redis.call('ZADD', KEYS[1], tonumber(ARGV[2]), ARGV[3]) end\n"
     "redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)\n" + _LEASE_TTL_TAIL_LUA
 )
 
@@ -1185,8 +1193,19 @@ class _RedisToolListingSessionLeaseCoordinator:
             repr(now),
             repr(idle_seconds),
             repr(now + idle_seconds),
-            "idle",
+            f"idle:{token}",
             f"active:{token}",
+        )
+
+    async def shorten_idle(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+        now: Final = time.time()
+        await self._client().eval(
+            _SHORTEN_IDLE_LUA,
+            1,
+            self._key(server_url, session_id),
+            repr(now),
+            repr(now + max(0.0, idle_seconds)),
+            f"idle:{token}",
         )
 
     async def remaining_hold_seconds(self, server_url: str, session_id: str) -> float:

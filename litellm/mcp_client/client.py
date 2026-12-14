@@ -582,6 +582,9 @@ class ToolListingSessionLeaseCoordinator(Protocol):
     async def remaining_hold_seconds(self, server_url: str, session_id: str) -> float: ...
     async def mark_closed(self, server_url: str, session_id: str, ttl_seconds: float) -> None: ...
     async def filter_closed(self, sessions: Sequence[tuple[str, str]]) -> frozenset[tuple[str, str]]: ...
+    async def shorten_idle(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+        """Move the idle hold that `token`'s release wrote, unless a later release has replaced it."""
+        ...
 
 
 class ToolListingSession:
@@ -1514,10 +1517,10 @@ class MCPClient:
         return min(remaining, step) if step > 0 else remaining
 
     async def _shorten_listing_session_lease(
-        self, coord: ToolListingSessionLeaseCoordinator, session_key: _SessionKey, delay_seconds: float
+        self, coord: ToolListingSessionLeaseCoordinator, session_key: _SessionKey, token: str, delay_seconds: float
     ) -> None:
         try:
-            await asyncio.wait_for(coord.release_active(*session_key, "", delay_seconds), 1.0)
+            await asyncio.wait_for(coord.shorten_idle(*session_key, token, delay_seconds), 1.0)
         except Exception:  # noqa: BLE001  # fail-open: leave cursor-TTL expiry intact when Redis release fails
             return
         tracker: Final = listing_session_tracker()
@@ -1572,14 +1575,15 @@ class MCPClient:
             finally:
                 release_active()
             if admitted or reattach:
+                token: Final = listing_session.lease_token
                 await self._release_listing_session_lease(listing_session, delay)
-                coord: Final = None if listing_session.reattaching else listing_session.lease_coordinator
+                coord: Final = listing_session.lease_coordinator
                 if owned:
                     listing_session.set_release_retained(
                         partial(tracker.expire_in, session_key)
-                        if coord is None
-                        else lambda d, c=coord: tracker.spawn_cleanup(
-                            partial(self._shorten_listing_session_lease, c, session_key, d)
+                        if coord is None or token is None
+                        else lambda d, c=coord, t=token: tracker.spawn_cleanup(
+                            partial(self._shorten_listing_session_lease, c, session_key, t, d)
                         )
                     )
                 return None

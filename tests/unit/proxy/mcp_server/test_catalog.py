@@ -2242,11 +2242,16 @@ async def test_redis_listing_session_lease_coordinator_preserves_overlapping_act
                 await self.zremrangebyscore(key, "-inf", cutoff)
                 self.zsets.setdefault(key, {})[keys_and_args[3]] = float(keys_and_args[2])
             elif script == catalog._RELEASE_ACTIVE_LUA:
+                bucket: Final = self.zsets.setdefault(key, {})
+                for member in tuple(member for member in bucket if member.startswith("idle:")):
+                    bucket.pop(member)
                 if float(keys_and_args[2]) > 0:
-                    self.zsets.setdefault(key, {})[keys_and_args[4]] = float(keys_and_args[3])
-                else:
-                    self.zsets.get(key, {}).pop(keys_and_args[4], None)
-                self.zsets.get(key, {}).pop(keys_and_args[5], None)
+                    bucket[keys_and_args[4]] = float(keys_and_args[3])
+                bucket.pop(keys_and_args[5], None)
+                await self.zremrangebyscore(key, "-inf", cutoff)
+            elif script == catalog._SHORTEN_IDLE_LUA:
+                if keys_and_args[3] in self.zsets.get(key, {}):
+                    self.zsets[key][keys_and_args[3]] = float(keys_and_args[2])
                 await self.zremrangebyscore(key, "-inf", cutoff)
             else:
                 raise AssertionError(f"Unexpected Lua script: {script}")
@@ -2305,6 +2310,15 @@ async def test_redis_listing_session_lease_coordinator_preserves_overlapping_act
     assert await coordinator.remaining_hold_seconds(url, sid) == pytest.approx(5.0)
     await coordinator.hold_active(url, sid, "page-close", 65.0)
     await coordinator.release_active(url, sid, "page-close", 0.0)
+    assert await coordinator.remaining_hold_seconds(url, sid) == 0.0
+
+    await coordinator.release_active(url, sid, "abandoned", 600.0)
+    await coordinator.shorten_idle(url, sid, "abandoned", 30.0)
+    assert await coordinator.remaining_hold_seconds(url, sid) == pytest.approx(30.0)
+    await coordinator.release_active(url, sid, "renewed", 600.0)
+    await coordinator.shorten_idle(url, sid, "abandoned", 0.0)
+    assert await coordinator.remaining_hold_seconds(url, sid) == pytest.approx(600.0)
+    await coordinator.shorten_idle(url, sid, "renewed", 0.0)
     assert await coordinator.remaining_hold_seconds(url, sid) == 0.0
 
     assert await coordinator.filter_closed(()) == frozenset()

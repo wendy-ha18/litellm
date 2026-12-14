@@ -6738,6 +6738,109 @@ async def test_overflow_reattach_releases_lease_but_not_other_owners_session(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("retry_renews_during_shorten", "expected_deleted", "expected_remaining_hold"),
+    [(False, ["sid-abandoned"], 0.0), (True, [], 569.0)],
+    ids=["abandoned", "renewed_by_retry"],
+)
+async def test_abandoned_continuation_closes_after_retry_window_unless_a_retry_renewed_it(
+    monkeypatch: pytest.MonkeyPatch,
+    retry_renews_during_shorten: bool,
+    expected_deleted: list[str],
+    expected_remaining_hold: float,
+) -> None:
+    server_url: Final = "https://example.com/mcp-abandoned"
+    clock: Final = _ControlledTimerLoop(asyncio.get_running_loop())
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(clock, max_per_owner=8, max_total=16)
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    holds: Final[dict[str, float]] = {}  # mutable-ok: models the shared Redis lease members and deadlines
+    deleted: Final[list[str]] = []  # mutable-ok: records upstream DELETEs
+    list_calls: Final[list[str]] = []  # mutable-ok: counts upstream tools/list calls
+    shorten_started: Final = asyncio.Event()
+    shorten_resume: Final = asyncio.Event()
+
+    class _SharedLease:
+        async def hold_active(self, server_url: str, session_id: str, token: str, hold_seconds: float) -> None:
+            holds[f"active:{token}"] = clock.time() + hold_seconds
+
+        async def release_active(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+            for member in tuple(member for member in holds if member.startswith("idle:")):
+                del holds[member]
+            if idle_seconds > 0:
+                holds[f"idle:{token}"] = clock.time() + idle_seconds
+            holds.pop(f"active:{token}", None)
+
+        async def shorten_idle(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+            shorten_started.set()
+            await shorten_resume.wait()
+            if f"idle:{token}" in holds:
+                holds[f"idle:{token}"] = clock.time() + idle_seconds
+
+        async def remaining_hold_seconds(self, server_url: str, session_id: str) -> float:
+            return max((0.0, *(deadline - clock.time() for deadline in holds.values())))
+
+        async def mark_closed(self, server_url: str, session_id: str, ttl_seconds: float) -> None:
+            return None
+
+        async def filter_closed(self, sessions: Sequence[tuple[str, str]]) -> frozenset[tuple[str, str]]:
+            return frozenset()
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "DELETE":
+            deleted.append(request.headers.get("mcp-session-id") or "")
+            return httpx2.Response(204)
+        message: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+        assert isinstance(message, JSONRPCRequest)
+        list_calls.append(message.method)
+        if len(list_calls) == 1:
+            return httpx2.Response(503, json={"error": "transient"})
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message.id,
+                "result": {"tools": [{"name": "renewed", "inputSchema": {"type": "object"}}], "nextCursor": "page-3"},
+            },
+        )
+
+    lease: Final = _SharedLease()
+    client: Final = MCPClient(
+        server_url=server_url,
+        protocol_version="2025-06-18",
+        timeout=60.0,
+        upstream_transport=httpx2.MockTransport(respond),
+    )
+
+    def continuation() -> ToolListingSession:
+        return ToolListingSession(
+            "sid-abandoned",
+            "2025-06-18",
+            owner_scope="caller-a",
+            ttl_seconds=600.0,
+            final_page_retry_window_seconds=30.0,
+            lease_coordinator=lease,
+        )
+
+    abandoned: Final = continuation()
+    with pytest.raises(httpx2.HTTPStatusError):
+        await client.list_tools_page(PaginatedRequestParams(cursor="page-2"), listing_session=abandoned)
+    abandoned.release_retained(30.0)
+    await asyncio.wait_for(shorten_started.wait(), timeout=1.0)
+    if retry_renews_during_shorten:
+        renewed: Final = await client.list_tools_page(
+            PaginatedRequestParams(cursor="page-2"), listing_session=continuation()
+        )
+        assert renewed.next_cursor == "page-3"
+    shorten_resume.set()
+    await clock.advance(0.0)
+    await clock.advance(31.0)
+
+    assert deleted == expected_deleted
+    assert await lease.remaining_hold_seconds(server_url, "sid-abandoned") == pytest.approx(expected_remaining_hold)
+    tracker.discard((server_url, "sid-abandoned"))
+
+
+@pytest.mark.asyncio
 async def test_overflow_reattach_explicit_release_fires_cleanup_immediately(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

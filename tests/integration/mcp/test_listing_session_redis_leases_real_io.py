@@ -20,6 +20,8 @@ async def test_redis_listing_session_lease_coordinator_executes_real_lua_scripts
     session_id: Final = f"session-{uuid.uuid4().hex[:8]}"
     lease_key: Final = coordinator._key(server_url, session_id)
     closed_key: Final = redis_cache.check_and_fix_namespace(coordinator._closed_raw_key(server_url, session_id))
+    abandoned_session: Final = f"abandoned-{uuid.uuid4().hex[:8]}"
+    abandoned_key: Final = coordinator._key(server_url, abandoned_session)
 
     try:
         # Overlapping active holds: shorter hold must not shrink TTL of longer hold.
@@ -51,6 +53,19 @@ async def test_redis_listing_session_lease_coordinator_executes_real_lua_scripts
         with Redis(host=redis_host, port=redis_port, decode_responses=True) as raw:
             assert raw.exists(ephemeral_key) == 0
 
+        await coordinator.release_active(server_url, abandoned_session, "tok-abandoned", 600.0)
+        await coordinator.shorten_idle(server_url, abandoned_session, "tok-abandoned", 20.0)
+        assert 15.0 < await coordinator.remaining_hold_seconds(server_url, abandoned_session) <= 20.0
+        with Redis(host=redis_host, port=redis_port, decode_responses=True) as raw:
+            assert 15 <= int(raw.ttl(abandoned_key)) <= 26
+        await coordinator.release_active(server_url, abandoned_session, "tok-renewed", 600.0)
+        await coordinator.shorten_idle(server_url, abandoned_session, "tok-abandoned", 0.0)
+        assert await coordinator.remaining_hold_seconds(server_url, abandoned_session) > 590.0
+        await coordinator.shorten_idle(server_url, abandoned_session, "tok-renewed", 0.0)
+        assert await coordinator.remaining_hold_seconds(server_url, abandoned_session) == 0.0
+        with Redis(host=redis_host, port=redis_port, decode_responses=True) as raw:
+            assert raw.exists(abandoned_key) == 0
+
         # Closed markers: non-positive TTL is a no-op; positive TTL persists and filters.
         assert await coordinator.filter_closed(()) == frozenset()
         await coordinator.mark_closed(server_url, session_id, 0.0)
@@ -65,4 +80,4 @@ async def test_redis_listing_session_lease_coordinator_executes_real_lua_scripts
             assert int(raw.ttl(closed_key)) > 0
     finally:
         with Redis(host=redis_host, port=redis_port) as raw:
-            raw.delete(lease_key, closed_key)
+            raw.delete(lease_key, closed_key, abandoned_key)
