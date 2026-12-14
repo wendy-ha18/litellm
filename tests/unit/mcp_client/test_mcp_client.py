@@ -4419,17 +4419,15 @@ async def test_mcp_http_client_factory_wires_listing_session_hooks_and_retry() -
         return httpx2.Response(200, headers={"mcp-session-id": "sid-captured"}, request=request)
 
     session: Final = ToolListingSession()
-    retry_calls = 0
 
     async def retry_once(send_once: Callable[[], Awaitable[httpx2.Response]]) -> httpx2.Response:
-        nonlocal retry_calls
-        retry_calls += 1
         try:
             return await send_once()
         except httpx2.HTTPStatusError:
             return await send_once()
 
-    session.response_retry = retry_once
+    retry_hook: Final = AsyncMock(side_effect=retry_once)
+    session.response_retry = retry_hook
     client: Final = MCPClient(server_url="https://example.test/mcp")
     factory: Final = client._create_httpx_client_factory(
         transport=httpx2.MockTransport(handler),
@@ -4444,12 +4442,12 @@ async def test_mcp_http_client_factory_wires_listing_session_hooks_and_retry() -
         ok_resp: Final = await http_client.post("https://example.test/mcp")
         assert ok_resp.status_code == 200
         assert session.session_id == "sid-captured"
-        assert retry_calls == 1
+        assert retry_hook.await_count == 1
         assert not http_client.post_failure.done()
 
         get_resp: Final = await http_client.get("https://example.test/mcp")
         assert get_resp.status_code == 200
-        assert retry_calls == 1
+        assert retry_hook.await_count == 1
 
         with pytest.raises(httpx2.HTTPStatusError):
             await http_client.post("https://example.test/fail")
