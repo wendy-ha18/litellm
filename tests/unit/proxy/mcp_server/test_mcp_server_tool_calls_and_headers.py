@@ -3,7 +3,7 @@ import contextlib
 import contextvars
 import json
 import os
-from collections.abc import Coroutine, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Coroutine, Iterator, Sequence
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Callable, Final, Literal
@@ -36,9 +36,11 @@ from starlette.types import Message, Receive, Scope, Send
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.proxy._types import (
     LiteLLM_MCPServerTable,
+    LitellmUserRoles,
     MCPTransport,
     UserAPIKeyAuth,
 )
+from litellm.proxy.mcp_server import mcp_server_manager as mcp_manager_module
 from litellm.proxy.mcp_server import operations as mcp_operations
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
 from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
@@ -6793,6 +6795,336 @@ class TestEnsureUpstreamInitializeInstructionsCached:
             assert "reload-target" not in global_mcp_server_manager._upstream_initialize_instructions_probed_at
         finally:
             global_mcp_server_manager._upstream_initialize_instructions_probed_at.pop("reload-target", None)
+
+
+_PEER_INSTRUCTIONS: Final = "Pass a ticket id to every peer tool."
+_TARGET_INSTRUCTIONS: Final = "Pass a project id to every target tool."
+_PAST_THE_PEEK: Final = "x" * 6144
+_TOOLS_CALL_TO_TARGET: Final = json.dumps(
+    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "target-echo", "arguments": {"text": "hi"}}}
+).encode()
+_CUT_TOOLS_CALL_TO_TARGET: Final = json.dumps(
+    {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "target-echo", "arguments": {"text": _PAST_THE_PEEK}},
+    }
+).encode()
+_INITIALIZED_NOTIFICATION: Final = b'{"jsonrpc": "2.0", "method": "notifications/initialized"}'
+_CLIENT_RESPONSE: Final = b'{"jsonrpc": "2.0", "id": 7, "result": {}}'
+_CUT_RESULT_FIRST_RESPONSE: Final = json.dumps(
+    {"result": {"content": [{"type": "text", "text": _PAST_THE_PEEK}]}, "jsonrpc": "2.0", "id": 7}
+).encode()
+_CUT_ERROR_FIRST_RESPONSE: Final = json.dumps(
+    {"error": {"code": -32603, "message": "sampling failed", "data": _PAST_THE_PEEK}, "jsonrpc": "2.0", "id": 7}
+).encode()
+_LARGE_INITIALIZE_PARAMS: Final = {
+    "protocolVersion": "2025-06-18",
+    "capabilities": {},
+    "clientInfo": {"name": "instructions-test", "version": "1.0.0"},
+    "_meta": {"pad": _PAST_THE_PEEK},
+}
+_CUT_INITIALIZE_METHOD_FIRST: Final = json.dumps(
+    {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": _LARGE_INITIALIZE_PARAMS}
+).encode()
+_CUT_INITIALIZE_PARAMS_FIRST: Final = json.dumps(
+    {"jsonrpc": "2.0", "id": 0, "params": _LARGE_INITIALIZE_PARAMS, "method": "initialize"}
+).encode()
+
+
+class _PeerAnsweringInstructions:
+    _last_initialize_instructions: Final = _PEER_INSTRUCTIONS
+
+    async def run_with_session(self, operation: Callable[[object], Awaitable[str]]) -> str:
+        return await operation(None)
+
+
+class _TargetAndPeerGateway:
+    def __init__(self) -> None:
+        self.opened: tuple[str, ...] = ()
+        self.instructions: tuple[str | None, ...] = ()
+
+    async def create_mcp_client(
+        self, server: MCPServer, mcp_auth_header: object = None, extra_headers: object = None, stdio_env: object = None
+    ) -> _PeerAnsweringInstructions:
+        self.opened = (*self.opened, server.name)
+        return _PeerAnsweringInstructions()
+
+    async def handle_request(self, request_scope: Scope, receive: Receive, send: Send) -> None:
+        from litellm.proxy.mcp_server.mcp_context import mcp_gateway_initialize_instructions
+        from litellm.proxy.mcp_server.scope_challenge import SCOPE_RESPONSE_KEY, OAuthScopeResponse
+
+        await _drain_body(receive)
+        self.instructions = (*self.instructions, mcp_gateway_initialize_instructions.get())
+        held: Final = request_scope.get(SCOPE_RESPONSE_KEY)
+        if isinstance(held, OAuthScopeResponse):
+            held.allow()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    async def serve_loop(self, *_: object, lifespan_state: object, init_options: InitializationOptions) -> None:
+        self.instructions = (*self.instructions, init_options.instructions)
+
+
+@contextlib.asynccontextmanager
+async def _sse_without_streams(*_: object) -> AsyncIterator[tuple[None, None]]:
+    yield (None, None)
+
+
+async def _gateway_request_to_target_and_peer(handler: str, method: str, body: bytes) -> _TargetAndPeerGateway:
+    from litellm.proxy.mcp_server import server as mcp_module
+
+    manager: Final = mcp_operations.global_mcp_server_manager
+    target: Final = _make_instruction_server(
+        "instructions-target", "target", alias="target", instructions=_TARGET_INSTRUCTIONS
+    )
+    peer: Final = _make_instruction_server("instructions-peer", "peer", alias="peer")
+    manager.registry.update({target.server_id: target, peer.server_id: peer})
+    gateway: Final = _TargetAndPeerGateway()
+    scope: Final[Scope] = {
+        "type": "http",
+        "method": method,
+        "path": "/mcp/sse" if handler == "handle_sse_mcp" else "/mcp/",
+        "headers": [(b"content-type", b"application/json")],
+    }
+    with (
+        patch.object(manager, "create_mcp_client", gateway.create_mcp_client),
+        patch(  # test-quality-ok: the ASGI handler resolves auth through a module-level function; no injection seam
+            "litellm.proxy.mcp_server.server.extract_mcp_auth_context",
+            new_callable=AsyncMock,
+            return_value=(
+                UserAPIKeyAuth(user_id="instructions-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+                None,
+                ["target", "peer"],
+                None,
+                None,
+                None,
+            ),
+        ),
+        patch(  # test-quality-ok: module flag guarding lazy session-manager startup; no injection seam
+            "litellm.proxy.mcp_server.server._SESSION_MANAGERS_INITIALIZED", True
+        ),
+        patch(  # test-quality-ok: session managers are module singletons; the downstream call is the observable
+            "litellm.proxy.mcp_server.server.session_manager_stateful",
+            SimpleNamespace(handle_request=gateway.handle_request),
+        ),
+        patch(  # test-quality-ok: session managers are module singletons; the downstream call is the observable
+            "litellm.proxy.mcp_server.server.session_manager_stateless",
+            SimpleNamespace(handle_request=gateway.handle_request),
+        ),
+        patch.object(mcp_module.sse, "connect_sse", _sse_without_streams),
+        patch.object(mcp_module, "serve_loop", gateway.serve_loop),
+    ):
+        try:
+            await getattr(mcp_module, handler)(
+                scope, AsyncMock(return_value={"type": "http.request", "body": body, "more_body": False}), AsyncMock()
+            )
+        finally:
+            manager._upstream_initialize_instructions_by_server_id.pop(peer.server_id, None)
+            manager._upstream_initialize_instructions_probed_at.pop(peer.server_id, None)
+    return gateway
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    (_TOOLS_CALL_TO_TARGET, _INITIALIZED_NOTIFICATION, _TOOLS_LIST, _CUT_TOOLS_CALL_TO_TARGET),
+    ids=("tools-call", "initialized-notification", "tools-list", "tools-call-past-the-peek"),
+)
+async def test_tool_traffic_opens_no_upstream_session_for_other_servers_instructions(body: bytes) -> None:
+    gateway: Final = await _gateway_request_to_target_and_peer("handle_streamable_http_mcp", "POST", body)
+    assert gateway.opened == (), f"tool traffic opened an instruction session to {gateway.opened}"
+    assert len(gateway.instructions) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "body"),
+    (
+        ("POST", _CLIENT_RESPONSE),
+        ("POST", _CUT_RESULT_FIRST_RESPONSE),
+        ("POST", _CUT_ERROR_FIRST_RESPONSE),
+        ("POST", b'{"jsonrpc": "2.0", "id": 9, "method":'),
+        ("POST", b"[" + _TOOLS_LIST + b"]"),
+        ("GET", b""),
+        ("DELETE", b""),
+    ),
+    ids=(
+        "response",
+        "result-first-response-past-the-peek",
+        "error-first-response-past-the-peek",
+        "malformed",
+        "batch",
+        "get-stream",
+        "delete",
+    ),
+)
+async def test_non_request_opens_no_upstream_session_for_other_servers_instructions(method: str, body: bytes) -> None:
+    gateway: Final = await _gateway_request_to_target_and_peer("handle_streamable_http_mcp", method, body)
+    assert gateway.opened == (), f"a {method} that is not a request opened an instruction session to {gateway.opened}"
+    assert len(gateway.instructions) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("handler", "method", "body"),
+    (
+        ("handle_streamable_http_mcp", "POST", _INITIALIZE),
+        ("handle_streamable_http_mcp", "POST", _CUT_INITIALIZE_METHOD_FIRST),
+        ("handle_streamable_http_mcp", "POST", _CUT_INITIALIZE_PARAMS_FIRST),
+        ("handle_sse_mcp", "GET", b""),
+    ),
+    ids=("initialize", "initialize-past-the-peek", "params-first-initialize-past-the-peek", "sse-stream"),
+)
+async def test_initialize_still_carries_instructions_probed_from_other_servers(
+    handler: str, method: str, body: bytes
+) -> None:
+    gateway: Final = await _gateway_request_to_target_and_peer(handler, method, body)
+    assert gateway.opened == ("peer",)
+    assert len(gateway.instructions) == 1
+    assert _PEER_INSTRUCTIONS in (gateway.instructions[0] or ""), gateway.instructions
+    assert _TARGET_INSTRUCTIONS in (gateway.instructions[0] or ""), gateway.instructions
+
+
+_PROBE_WINDOW: Final = mcp_manager_module.MCP_HEALTH_CHECK_TIMEOUT
+_PROBE_START: Final = 1000.0
+
+
+class _SteppedClock:
+    def __init__(self) -> None:
+        self.now = _PROBE_START
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+class _PeerSession:
+    def __init__(self, ending: type[BaseException] | None) -> None:
+        self.started: Final = asyncio.Event()
+        self.finish: Final = asyncio.Event()
+        self._ending: Final = ending
+        self._last_initialize_instructions: Final = None
+
+    async def run_with_session(self, operation: Callable[[object], Awaitable[str]]) -> str:
+        self.started.set()
+        await self.finish.wait()
+        if self._ending is not None:
+            raise self._ending()
+        return await operation(None)
+
+
+class _PeerProbes:
+    def __init__(self, ending: type[BaseException] | None) -> None:
+        self.manager: Final = mcp_manager_module.MCPServerManager()
+        self.peer: Final = _make_instruction_server("probe-window-peer", "peer")
+        self.clock: Final = _SteppedClock()
+        self._ending: Final = ending
+        self._sessions: tuple[_PeerSession, ...] = ()
+        self._opened: tuple[tuple[_PeerSession, Awaitable[object]], ...] = ()
+
+    async def create_mcp_client(
+        self, server: MCPServer, mcp_auth_header: object = None, extra_headers: object = None, stdio_env: object = None
+    ) -> _PeerSession:
+        session: Final = _PeerSession(self._ending)
+        self._sessions = (*self._sessions, session)
+        return session
+
+    async def initialize_at(self, now: float) -> bool:
+        self.clock.now = now
+        opened_before: Final = len(self._sessions)
+        attempt: Final = asyncio.ensure_future(
+            asyncio.gather(
+                self.manager.ensure_upstream_initialize_instructions_cached(self.peer), return_exceptions=True
+            )
+        )
+        while not attempt.done() and not any(session.started.is_set() for session in self._sessions[opened_before:]):
+            await asyncio.sleep(0)
+        if len(self._sessions) == opened_before:
+            return False
+        self._opened = (*self._opened, (self._sessions[-1], attempt))
+        return True
+
+    async def end_attempt(self, index: int, now: float) -> None:
+        session, attempt = self._opened[index]
+        self.clock.now = now
+        session.finish.set()
+        await attempt
+
+    async def end_all(self) -> None:
+        for session, attempt in self._opened:
+            session.finish.set()
+            await attempt
+
+
+@contextlib.asynccontextmanager
+async def _peer_probes(ending: type[BaseException] | None) -> AsyncIterator[_PeerProbes]:
+    probes: Final = _PeerProbes(ending)
+    with (
+        patch.object(probes.manager, "create_mcp_client", probes.create_mcp_client),
+        patch.object(mcp_manager_module, "time", probes.clock),
+    ):
+        try:
+            yield probes
+        finally:
+            await probes.end_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ending",
+    (TimeoutError, ConnectionError, asyncio.CancelledError, None),
+    ids=("timed-out", "refused", "cancelled", "no-instructions"),
+)
+async def test_peer_probe_is_not_retried_within_the_window_from_when_it_finished(
+    ending: type[BaseException] | None,
+) -> None:
+    finished_at: Final = _PROBE_START + 1.5 * _PROBE_WINDOW
+    async with _peer_probes(ending) as probes:
+        assert await probes.initialize_at(_PROBE_START)
+        await probes.end_attempt(0, finished_at)
+        assert not await probes.initialize_at(finished_at + 0.5 * _PROBE_WINDOW), "retried inside the window"
+        assert await probes.initialize_at(finished_at + _PROBE_WINDOW), "not retried once the window passed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attempts_before_a_refresh", (0, 1))
+async def test_initialize_opens_no_second_peer_probe_while_one_runs_past_the_window(
+    attempts_before_a_refresh: int,
+) -> None:
+    past_the_window: Final = _PROBE_START + 2 * _PROBE_WINDOW
+    async with _peer_probes(TimeoutError) as probes:
+        for _ in range(attempts_before_a_refresh):
+            assert await probes.initialize_at(_PROBE_START)
+            probes.manager.clear_initialize_instructions()
+        assert await probes.initialize_at(_PROBE_START)
+        for earlier in range(attempts_before_a_refresh):
+            await probes.end_attempt(earlier, _PROBE_START)
+        assert not await probes.initialize_at(past_the_window), "a second attempt started while one runs"
+        await probes.end_attempt(attempts_before_a_refresh, past_the_window)
+        assert not await probes.initialize_at(past_the_window + 0.5 * _PROBE_WINDOW), "retried inside the window"
+        assert await probes.initialize_at(past_the_window + _PROBE_WINDOW), "not retried once the window passed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refresh",
+    (
+        pytest.param(lambda manager, _: manager.clear_initialize_instructions(), id="catalog-refresh"),
+        pytest.param(lambda manager, server_id: manager.invalidate_discovery_lists(server_id), id="server-refresh"),
+    ),
+)
+@pytest.mark.parametrize("earlier_attempt_ended", (False, True))
+async def test_refresh_mid_probe_lets_the_next_initialize_probe_the_peer(
+    refresh: Callable[[mcp_manager_module.MCPServerManager, str], None], earlier_attempt_ended: bool
+) -> None:
+    refreshed_at: Final = _PROBE_START + 0.5 * _PROBE_WINDOW
+    async with _peer_probes(TimeoutError) as probes:
+        assert await probes.initialize_at(_PROBE_START)
+        refresh(probes.manager, probes.peer.server_id)
+        if earlier_attempt_ended:
+            await probes.end_attempt(0, refreshed_at)
+        assert await probes.initialize_at(refreshed_at)
 
 
 class TestGatewayCreateInitializationOptions:

@@ -2288,7 +2288,7 @@ class MCPServerManager:
         per_user_token_cache: MCPPerUserTokenCache | None = None,
         discovery_clock: Callable[[], float] = time.monotonic,
         upstream_transport: httpx2.AsyncBaseTransport | None = None,
-    ):
+    ) -> None:
         self._per_user_oauth_token_store = per_user_oauth_token_store or LazyPerUserOAuthTokenStore(
             self.get_mcp_server_by_id
         )
@@ -2359,10 +2359,8 @@ class MCPServerManager:
         self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
-        # Per-server monotonic timestamp of last upstream prefetch attempt (success,
-        # empty result, or failure). Used to throttle re-probes for servers that do
-        # not return instructions, and to apply a short cooldown after failures.
         self._upstream_initialize_instructions_probed_at: dict[str, float] = {}
+        self._upstream_initialize_instructions_probing: dict[str, object] = {}  # mutable-ok: running attempt per server
         # Last set of config server ids found shadowed by database rows. reload_servers_from_database
         # runs on the config-reload timer, so this keeps a standing misconfiguration from re-logging
         # the same warning every interval; a change in the set logs again.
@@ -2750,11 +2748,11 @@ class MCPServerManager:
           - auth preconditions match health_check_server's skip rules
             (per-user auth / missing static auth token / static headers that
             reference a per-user env var),
-          - a prior probe attempt for this server is within
-            MCP_HEALTH_CHECK_TIMEOUT seconds (the probe is a health-check-shaped
+          - an attempt for this server is still running, or the last one ended
+            within MCP_HEALTH_CHECK_TIMEOUT seconds (the probe is a health-check-shaped
             op and already uses this knob for its inner call timeout; reusing it
             as the cooldown avoids reconnecting on every gateway initialize when
-            upstream returns empty or fails).
+            upstream returns empty or fails). A catalog refresh clears both.
         """
         if server.spec_path:
             return
@@ -2775,13 +2773,17 @@ class MCPServerManager:
             return
 
         last_probed_at: Final = self._upstream_initialize_instructions_probed_at.get(server.server_id)
-        if last_probed_at is not None and (time.monotonic() - last_probed_at) < MCP_HEALTH_CHECK_TIMEOUT:
+        if last_probed_at is not None and (
+            server.server_id in self._upstream_initialize_instructions_probing
+            or (time.monotonic() - last_probed_at) < MCP_HEALTH_CHECK_TIMEOUT
+        ):
             return
 
         # Record the attempt up-front so that a failure / empty response does not
         # cause every subsequent initialize request to re-open the upstream session.
+        attempt: Final = object()
         self._upstream_initialize_instructions_probed_at[server.server_id] = time.monotonic()
-
+        self._upstream_initialize_instructions_probing[server.server_id] = attempt
         try:
             resolved_static_headers: Final = await self._resolve_static_headers_with_env_vars(
                 server=server,
@@ -2807,6 +2809,11 @@ class MCPServerManager:
                 server.name,
                 e,
             )
+        finally:
+            if self._upstream_initialize_instructions_probing.get(server.server_id) is attempt:
+                del self._upstream_initialize_instructions_probing[server.server_id]
+                if server.server_id in self._upstream_initialize_instructions_probed_at:
+                    self._upstream_initialize_instructions_probed_at[server.server_id] = time.monotonic()
 
     _ensure_upstream_initialize_instructions_cached = ensure_upstream_initialize_instructions_cached
 

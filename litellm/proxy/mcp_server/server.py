@@ -1306,6 +1306,7 @@ if MCP_AVAILABLE:
         scoped_server_endpoint: bool = False,
         is_initialize: bool = False,
         allow_unusable_profiles: bool = False,
+        probe_upstream: bool = True,
     ) -> AsyncIterator[None]:
         allowed: Final = (
             (
@@ -1329,7 +1330,7 @@ if MCP_AVAILABLE:
             await operations._raise_if_initialize_grants_no_mcp_servers(
                 allowed, user_api_key_auth, mcp_servers, client_ip
             )
-        if allowed:
+        if allowed and probe_upstream:
             # return_exceptions=True: a per-server probe failure (incl. CancelledError
             # bubbled from anyio task group teardown on connection refused) must not
             # cancel sibling probes or 500 the gateway initialize request.
@@ -1591,6 +1592,14 @@ if MCP_AVAILABLE:
             return JSONRPCRequest.model_validate_json(body).method
         except ValidationError:
             return None
+
+    def _cut_peek_may_be_initialize(body: bytes) -> bool:
+        if len(body) < _MCP_ROUTING_PEEK_MAX_BYTES:
+            return False
+        text: Final = body.decode("utf-8", errors="replace")
+        if _jsonrpc_text_method(text) not in (None, "initialize"):
+            return False
+        return all(_jsonrpc_text_top_level_key_end(text, key) is None for key in ("result", "error"))
 
     def _extract_initialize_client_info(body: bytes) -> Implementation | None:
         try:
@@ -2974,6 +2983,7 @@ if MCP_AVAILABLE:
                         is_initialize=is_initialize,
                         allow_unusable_profiles=_jsonrpc_text_method(body.decode("utf-8", errors="replace"))
                         in {"tools/call", "tools/list"},
+                        probe_upstream=is_initialize or _cut_peek_may_be_initialize(body),
                     )
                 ):
                     if (
