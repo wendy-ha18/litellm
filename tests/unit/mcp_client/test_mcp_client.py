@@ -6678,6 +6678,66 @@ async def test_overflow_reattach_does_not_drop_other_owners_retained_session(
 
 
 @pytest.mark.asyncio
+async def test_overflow_reattach_releases_lease_but_not_other_owners_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server_url: Final = "https://example.com/mcp"
+    session_key: Final = (server_url, "shared-sess")
+    loop: Final = asyncio.get_running_loop()
+    isolated_tracker: Final = mcp_client_module._ToolListingSessionTracker(loop, max_per_owner=1, max_total=4)
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: isolated_tracker)
+    terminated: Final[list[str]] = []
+    released: Final[list[tuple[str, str, str, float]]] = []
+
+    async def terminate_a() -> None:
+        terminated.append("a")
+
+    async def terminate_b() -> None:
+        terminated.append("b")
+
+    class _RecordingLeaseCoordinator:
+        async def hold_active(self, server_url: str, session_id: str, token: str, hold_seconds: float) -> None:
+            return None
+
+        async def release_active(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+            released.append((server_url, session_id, token, idle_seconds))
+
+        async def remaining_hold_seconds(self, server_url: str, session_id: str) -> float:
+            return 0.0
+
+        async def mark_closed(self, server_url: str, session_id: str, ttl_seconds: float) -> None:
+            return None
+
+        async def filter_closed(self, session_keys: tuple[tuple[str, str], ...]) -> frozenset[tuple[str, str]]:
+            return frozenset()
+
+    assert isolated_tracker.try_retain(session_key, ("owner-a", server_url), 30.0, terminate_a)
+    assert isolated_tracker.try_retain((server_url, "b-fill"), ("owner-b", server_url), 30.0, terminate_b)
+    session_b: Final = ToolListingSession(
+        "shared-sess",
+        "2025-11-25",
+        owner_scope="owner-b",
+        ttl_seconds=30.0,
+        lease_coordinator=_RecordingLeaseCoordinator(),
+    )
+    session_b.set_lease_token("tok-b")
+    isolated_tracker.pause_expiration(session_key)
+    session_b.retain_for_page(had_cursor=True, has_next_cursor=True)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _r: httpx2.Response(204))) as http_client:
+        assert await MCPClient(server_url=server_url)._finalize_listing_session(http_client, session_b) is None
+
+    assert released == [(server_url, "shared-sess", "tok-b", 30.0)]
+    session_b.release_retained(0.0)
+    await asyncio.sleep(0)
+    if isolated_tracker._pending_cleanups:
+        await asyncio.gather(*tuple(isolated_tracker._pending_cleanups))
+    assert isolated_tracker._entries[session_key].owner_key == ("owner-a", server_url)
+    assert not terminated
+    isolated_tracker.discard(session_key)
+    isolated_tracker.discard((server_url, "b-fill"))
+
+
+@pytest.mark.asyncio
 async def test_overflow_reattach_explicit_release_fires_cleanup_immediately(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
