@@ -1560,7 +1560,14 @@ class MCPClient:
                 await self._delete_listing_session_http(http_client, listing_session.headers)
             except Exception:  # noqa: BLE001  # cleanup failure must not mask capacity rejection
                 verbose_logger.debug("MCP tool listing session termination failed")
-            return MCPToolListingSessionLimitError() if listing_session.requires_retention else None
+            if not listing_session.requires_retention:
+                return None
+            if listing_session.lease_coordinator is None:
+                verbose_logger.warning(
+                    "MCP tool listing session limit reached on this worker without coordination Redis. "
+                    "Multi-worker deployments need Redis for listing sessions, set general_settings.coordination_redis"
+                )
+            return MCPToolListingSessionLimitError()
         release_active()
         try:
             await self._release_listing_session_lease(listing_session, 0.0)

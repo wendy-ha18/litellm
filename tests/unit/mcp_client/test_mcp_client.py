@@ -5304,6 +5304,56 @@ async def test_session_bound_per_owner_cap_rejects_overflow_without_deleting_act
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_coordinator", [False, True], ids=["without_redis", "with_redis"])
+async def test_listing_session_cap_rejection_logs_the_redis_setting_only_without_a_coordinator(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, with_coordinator: bool
+) -> None:
+    server_url: Final = "https://example.com/mcp-cap-log"
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(
+        asyncio.get_running_loop(), max_per_owner=1, max_total=4
+    )
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+
+    async def keep_open() -> None:
+        return None
+
+    class _NothingClosedLease:
+        async def hold_active(self, server_url: str, session_id: str, token: str, hold_seconds: float) -> None:
+            return None
+
+        async def release_active(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+            return None
+
+        async def remaining_hold_seconds(self, server_url: str, session_id: str) -> float:
+            return 0.0
+
+        async def mark_closed(self, server_url: str, session_id: str, ttl_seconds: float) -> None:
+            return None
+
+        async def filter_closed(self, sessions: Sequence[tuple[str, str]]) -> frozenset[tuple[str, str]]:
+            return frozenset()
+
+    assert tracker.try_retain((server_url, "sid-retained"), ("caller-a", server_url), 30.0, keep_open)
+    session: Final = ToolListingSession(
+        owner_scope="caller-a",
+        ttl_seconds=30.0,
+        lease_coordinator=_NothingClosedLease() if with_coordinator else None,
+    )
+    await session.observe_response(httpx2.Response(200, headers={"mcp-session-id": "sid-over-cap"}))
+    session.retain_for_page(had_cursor=False, has_next_cursor=True)
+    caplog.set_level(logging.WARNING, logger="LiteLLM")
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _r: httpx2.Response(204))) as http_client:
+        rejection: Final = await MCPClient(server_url=server_url)._finalize_listing_session(http_client, session)
+
+    assert isinstance(rejection, mcp_client_module.MCPToolListingSessionLimitError)
+    redis_hints: Final = tuple(
+        record.getMessage() for record in caplog.records if "coordination_redis" in record.getMessage()
+    )
+    assert len(redis_hints) == (0 if with_coordinator else 1), caplog.text
+    tracker.discard((server_url, "sid-retained"))
+
+
+@pytest.mark.asyncio
 async def test_session_bound_global_cap_rejects_second_server_instead_of_evicting_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
