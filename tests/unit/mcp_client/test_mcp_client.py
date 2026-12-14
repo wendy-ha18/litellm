@@ -4456,6 +4456,52 @@ async def test_mcp_http_client_factory_wires_listing_session_hooks_and_retry() -
 
 
 @pytest.mark.asyncio
+async def test_overlapping_continuations_release_their_own_lease_tokens() -> None:
+    from collections.abc import Sequence
+
+    from litellm.mcp_client.client import ToolListingSession, listing_session_tracker
+
+    released: Final[list[str]] = []  # mutable-ok: records released lease tokens in order
+
+    class _RecordingLease:
+        async def hold_active(self, server_url: str, session_id: str, token: str, hold_seconds: float) -> None:
+            return None
+
+        async def release_active(self, server_url: str, session_id: str, token: str, idle_seconds: float) -> None:
+            released.append(token)
+
+        async def remaining_hold_seconds(self, server_url: str, session_id: str) -> float:
+            return 0.0
+
+        async def mark_closed(self, server_url: str, session_id: str, ttl_seconds: float) -> None:
+            return None
+
+        async def filter_closed(self, sessions: Sequence[tuple[str, str]]) -> frozenset[tuple[str, str]]:
+            return frozenset()
+
+    lease: Final = _RecordingLease()
+    client: Final = MCPClient(server_url="https://lease-overlap.example/mcp", transport_type=MCPTransport.http)
+    session_key: Final = ("https://lease-overlap.example/mcp", "sid-overlap")
+    first: Final = ToolListingSession(session_id="sid-overlap", lease_coordinator=lease)
+    second: Final = ToolListingSession(session_id="sid-overlap", lease_coordinator=lease)
+    async with httpx2.AsyncClient() as http_client:
+        assert await client._pause_listing_session_expiration(http_client, first)
+        assert await client._pause_listing_session_expiration(http_client, second)
+    first_token: Final = first.lease_token
+    second_token: Final = second.lease_token
+    assert first_token is not None and second_token is not None and first_token != second_token
+
+    listing_session_tracker().release_active(session_key)
+    await client._release_listing_session_lease(first, 30.0)
+    assert released == [first_token], "the first finisher must release its own hold while the other is in flight"
+
+    listing_session_tracker().release_active(session_key)
+    await client._release_listing_session_lease(second, 30.0)
+    assert released == [first_token, second_token]
+    assert not listing_session_tracker().is_retained_or_active(session_key)
+
+
+@pytest.mark.asyncio
 async def test_mcp_client_lease_helpers_defer_on_read_error_and_delete_when_idle() -> None:
     import time
     from collections.abc import Sequence

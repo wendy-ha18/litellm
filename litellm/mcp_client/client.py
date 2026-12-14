@@ -1372,8 +1372,6 @@ class MCPClient:
             return
         if listing_session.session_id is None or not self.server_url:
             return
-        if listing_session_tracker().is_active((self.server_url, listing_session.session_id)):
-            return
         try:
             await asyncio.wait_for(
                 coordinator.release_active(self.server_url, listing_session.session_id, token, idle_seconds), 1.0
