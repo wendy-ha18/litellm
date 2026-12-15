@@ -461,7 +461,9 @@ class _ToolListingSessionTracker:
         return self._active_counts.get(session_key, 0) > 0
 
     def is_retained_or_active(self, session_key: _SessionKey) -> bool:
-        return session_key in self._entries or self._active_counts.get(session_key, 0) > 0
+        return (
+            session_key in self._entries or session_key in self._deferred or self._active_counts.get(session_key, 0) > 0
+        )
 
     def defer_if_absent(
         self, session_key: _SessionKey, owner_key: _SessionKey, delay_seconds: float, terminate: _SessionTerminator

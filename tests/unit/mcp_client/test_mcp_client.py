@@ -6,6 +6,7 @@ import logging
 import os
 import queue
 import sys
+import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from pathlib import Path
@@ -4275,7 +4276,7 @@ async def test_listing_session_tracker_enforces_owner_and_total_caps() -> None:
     tracker.defer_if_absent(
         ("https://s", "sid-deferred"), ("owner-c", "https://s"), 5.0, partial(terminate, "sid-deferred")
     )
-    assert not tracker.is_retained_or_active(("https://s", "sid-deferred"))
+    assert tracker.is_retained_or_active(("https://s", "sid-deferred"))
     await clock.advance(5.0)
     assert terminated == ["sid-deferred"]
 
@@ -6254,6 +6255,54 @@ async def test_failed_delete_at_cursor_expiry_is_retried(monkeypatch: pytest.Mon
     await clock.advance(30.0)
 
     assert delete_statuses == [503, 204], "a transient DELETE failure at cursor expiry must be retried"
+
+
+@pytest.mark.asyncio
+async def test_cleanup_spares_a_session_an_overflow_continuation_deferred_during_its_hold_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server_url: Final = "https://example.com/mcp-overflow-race"
+    session_key: Final = (server_url, "sid-overflow")
+    owner_key: Final = ("caller-a", server_url)
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(
+        asyncio.get_running_loop(), max_per_owner=1, max_total=8
+    )
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    hold_read_started: Final = asyncio.Event()
+    hold_read_reply: Final = asyncio.Event()
+    deleted: Final[list[str | None]] = []  # mutable-ok: records upstream DELETEs
+
+    class _SlowHoldRead:
+        async def remaining_hold_seconds(self, server_url: str, session_id: str) -> float:
+            hold_read_started.set()
+            await hold_read_reply.wait()
+            return 0.0
+
+        async def filter_closed(self, sessions: Sequence[tuple[str, str]]) -> frozenset[tuple[str, str]]:
+            return frozenset()
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        deleted.append(request.headers.get("mcp-session-id"))
+        return httpx2.Response(204)
+
+    async def later_cleanup() -> None:
+        return None
+
+    client: Final = MCPClient(server_url=server_url, upstream_transport=httpx2.MockTransport(respond))
+    cleanup: Final = asyncio.create_task(
+        client._terminate_listing_session(
+            {}, {"mcp-session-id": "sid-overflow"}, _SlowHoldRead(), "sid-overflow", owner_key, time.monotonic() + 60
+        )
+    )
+    await asyncio.wait_for(hold_read_started.wait(), 1.0)
+    assert tracker.try_retain((server_url, "sid-other"), owner_key, 60.0, later_cleanup)
+    assert tracker.defer_overflow(session_key, owner_key, 60.0, later_cleanup, True)
+    hold_read_reply.set()
+    await cleanup
+
+    assert deleted == [], "cleanup must not DELETE a session that an overflow continuation just deferred"
+    tracker.discard(session_key)
+    tracker.discard((server_url, "sid-other"))
 
 
 @pytest.mark.asyncio
