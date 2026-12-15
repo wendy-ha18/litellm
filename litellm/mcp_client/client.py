@@ -1415,9 +1415,6 @@ class MCPClient:
             )
         except Exception:  # noqa: BLE001  # fail-open: lease sync must not fail tool listing
             verbose_logger.debug("MCP tool listing session lease hold failed")
-        except BaseException:
-            listing_session_tracker().release_active((self.server_url, listing_session.session_id))
-            raise
         else:
             listing_session.set_lease_token(token)
         return True
@@ -1522,7 +1519,7 @@ class MCPClient:
             listing_session.lease_coordinator,
             listing_session.session_id,
             owner_key,
-            time.monotonic() + ttl,
+            time.monotonic() + ttl + retry_step,
             retry_step,
         )
         defer: Final = partial(tracker.defer_if_absent, session_key, owner_key)
