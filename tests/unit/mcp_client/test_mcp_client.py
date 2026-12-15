@@ -7,7 +7,7 @@ import os
 import queue
 import sys
 from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from pathlib import Path
 from types import ModuleType
 from typing import Final
@@ -6254,6 +6254,50 @@ async def test_failed_delete_at_cursor_expiry_is_retried(monkeypatch: pytest.Mon
     await clock.advance(30.0)
 
     assert delete_statuses == [503, 204], "a transient DELETE failure at cursor expiry must be retried"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_failure", "over_cap"),
+    [("503", False), ("connect_error", False), ("503", True)],
+    ids=["final_page_503", "final_page_transport_error", "cap_rejection_503"],
+)
+async def test_failed_immediate_delete_is_retried(
+    monkeypatch: pytest.MonkeyPatch, first_failure: str, over_cap: bool
+) -> None:
+    from types import SimpleNamespace
+
+    clock: Final = _ControlledTimerLoop(asyncio.get_running_loop())
+    tracker: Final = mcp_client_module._ToolListingSessionTracker(clock, max_per_owner=1, max_total=8)
+    monkeypatch.setattr(mcp_client_module, "listing_session_tracker", lambda: tracker)
+    monkeypatch.setattr(mcp_client_module, "time", SimpleNamespace(monotonic=clock.time, time=clock.time))
+    server_url: Final = "https://example.com/mcp-immediate-delete"
+    outcomes: Final[list[str]] = []  # mutable-ok: records upstream DELETE outcomes in order
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.method == "DELETE"
+        outcomes.append("204" if outcomes else first_failure)
+        if outcomes[-1] == "connect_error":
+            raise httpx2.ConnectError("upstream unreachable", request=request)
+        return httpx2.Response(int(outcomes[-1]))
+
+    async def keep_open() -> None:
+        return None
+
+    if over_cap:
+        assert tracker.try_retain((server_url, "sid-retained"), ("caller-a", server_url), 600.0, keep_open)
+    session: Final = ToolListingSession(owner_scope="caller-a", ttl_seconds=600.0, final_page_retry_window_seconds=30.0)
+    await session.observe_response(httpx2.Response(200, headers={"mcp-session-id": "sid-done"}))
+    session.retain_for_page(had_cursor=False, has_next_cursor=over_cap)
+    client: Final = MCPClient(server_url=server_url, upstream_transport=httpx2.MockTransport(respond))
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as http_client:
+        with suppress(httpx2.ConnectError):
+            await client._finalize_listing_session(http_client, session)
+    assert outcomes == [first_failure]
+    await clock.advance(30.0)
+
+    assert outcomes == [first_failure, "204"], "a transient failure of the immediate DELETE must be retried"
+    tracker.discard((server_url, "sid-retained"))
 
 
 @pytest.mark.asyncio

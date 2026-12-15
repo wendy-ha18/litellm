@@ -239,6 +239,7 @@ def _first_non_cancelled_cause(exc: BaseException, cleanup_errors: tuple[Excepti
 
 _SDK_READ_TIMEOUT_CODE: Final = REQUEST_TIMEOUT
 """The code the MCP SDK puts on its own elapsed read timeout."""
+_RETRYABLE_DELETE_STATUSES: Final = frozenset({408, 429, 500, 502, 503, 504})
 
 
 def as_mcp_read_timeout(exc: BaseException) -> TimeoutError | None:
@@ -1523,6 +1524,7 @@ class MCPClient:
             retry_step,
         )
         defer: Final = partial(tracker.defer_if_absent, session_key, owner_key)
+        retry_delete: Final = partial(defer, retry_step, terminator)
         if (delay := listing_session.retention_seconds) is not None and delay > 0:
             retain: Final = partial(
                 tracker.try_retain,
@@ -1554,7 +1556,7 @@ class MCPClient:
                 await self._release_listing_session_lease(listing_session, delay)
                 return None
             try:
-                await self._delete_listing_session_http(http_client, listing_session.headers)
+                await self._delete_listing_session_or_defer(http_client, listing_session, retry_delete)
             except Exception:  # noqa: BLE001  # cleanup failure must not mask capacity rejection
                 verbose_logger.debug("MCP tool listing session termination failed")
             if not listing_session.requires_retention:
@@ -1584,10 +1586,23 @@ class MCPClient:
                 defer(retry_step or min(ttl, 5.0), terminator)
             raise
         tracker.discard(session_key)
-        delete_response: Final = await self._delete_listing_session_http(http_client, listing_session.headers)
+        delete_response: Final = await self._delete_listing_session_or_defer(http_client, listing_session, retry_delete)
         if delete_response.status_code < 300 or delete_response.status_code in {404, 410}:
             await self._mark_listing_session_closed(listing_session.lease_coordinator, listing_session.session_id, ttl)
         return None
+
+    async def _delete_listing_session_or_defer(
+        self, http_client: httpx2.AsyncClient, listing_session: ToolListingSession, defer: Callable[[], None]
+    ) -> httpx2.Response:
+        """DELETE the upstream session now, handing a transient failure to `defer` for a bounded retry."""
+        try:
+            response: Final = await self._delete_listing_session_http(http_client, listing_session.headers)
+        except Exception:
+            defer()
+            raise
+        if response.status_code in _RETRYABLE_DELETE_STATUSES:
+            defer()
+        return response
 
     async def _delete_listing_session_http(
         self, http_client: httpx2.AsyncClient, headers: Mapping[str, str]
@@ -1660,7 +1675,7 @@ class MCPClient:
                 await self._mark_listing_session_closed(
                     lease_coordinator, session_id, MCP_TOOL_LISTING_CURSOR_TTL_SECONDS
                 )
-            elif delete_response.status_code in {408, 429, 500, 502, 503, 504}:
+            elif delete_response.status_code in _RETRYABLE_DELETE_STATUSES:
                 schedule_delete_retry()
         except Exception:  # noqa: BLE001  # background cleanup must not fail the event loop
             verbose_logger.debug("Deferred MCP tool listing session termination failed")
